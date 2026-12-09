@@ -18,6 +18,11 @@
 //    re-simulated; the previous frame's Vmax is reused. The brightness
 //    quantisation step is 110/255 = 0.43 mV, so the tolerance is far
 //    below one grey level. This makes a full-length render feasible.
+//    The repetitive-firing period is not exactly the frame duration, so
+//    a frozen group's phase would go stale over a long skip. When its
+//    input finally changes, the state is first advanced along the limit
+//    cycle by (skipped time mod period), using a period measured at
+//    startup for the white current. See validation/RESULTS.md.
 //
 // Gating variables use the Rush-Larsen update with rate constants tabulated
 // every 0.05 mV; membrane potential uses forward Euler. Parameters are the
@@ -64,12 +69,49 @@ static void build_tables(float dt) {
     }
 }
 
+// One production-scheme step; returns the new V.
+static float step_state(float v, float *m, float *h, float *n,
+                        float i_inj, float dt) {
+    int bin = (int)((v - V_MIN) * (1.0f / V_STEP) + 0.5f);
+    if (bin < 0) bin = 0;
+    if (bin >= N_BINS) bin = N_BINS - 1;
+    float mm = m_inf[bin] + (*m - m_inf[bin]) * m_dec[bin];
+    float hh = h_inf[bin] + (*h - h_inf[bin]) * h_dec[bin];
+    float nn = n_inf[bin] + (*n - n_inf[bin]) * n_dec[bin];
+    *m = mm; *h = hh; *n = nn;
+    float i_na = 120.0f * mm * mm * mm * hh * (v - 50.0f);
+    float i_k  = 36.0f * nn * nn * nn * nn * (v + 77.0f);
+    float i_l  = 0.3f * (v + 54.387f);
+    return v + dt * (i_inj - i_na - i_k - i_l); // Cm = 1
+}
+
+// Mean interspike interval under constant white current, measured with
+// the production scheme; 0 if the axon does not fire repetitively.
+static double measure_period(float dt, float i_white) {
+    int rest = (int)((-65.0f - V_MIN) / V_STEP + 0.5f);
+    float v = -65.0f, m = m_inf[rest], h = h_inf[rest], n = n_inf[rest];
+    int steps = (int)(2000.0 / dt);
+    double first = -1, last = -1;
+    int count = 0;
+    for (int s = 1; s <= steps; s++) {
+        float vn = step_state(v, &m, &h, &n, i_white, dt);
+        if (v < 0 && vn >= 0 && s * dt >= 500.0) {
+            double t = (s - 1 + (0 - v) / (vn - v)) * dt;
+            if (first < 0) first = t;
+            last = t; count++;
+        }
+        v = vn;
+    }
+    return count > 1 ? (last - first) / (count - 1) : 0.0;
+}
+
 typedef struct {
     float *V, *m, *h, *n, *vmax;
     float *startV, *startM, *startH, *startN; // state at frame start
     float *settled_vmax;
     int *count;
     int *spikes_frame;   // spikes per axon in the last simulated frame
+    int *skipped;        // consecutive frames skipped while settled
     uint8_t *input;
     uint8_t *settled;
     int ngroups;
@@ -88,12 +130,13 @@ static int groups_alloc(Groups *g, size_t cap) {
     g->settled_vmax = malloc(cap * sizeof(float));
     g->count = malloc(cap * sizeof(int));
     g->spikes_frame = malloc(cap * sizeof(int));
+    g->skipped = malloc(cap * sizeof(int));
     g->input = malloc(cap);
     g->settled = malloc(cap);
     g->ngroups = 0;
     return g->V && g->m && g->h && g->n && g->vmax && g->startV && g->startM
         && g->startH && g->startN && g->settled_vmax && g->count
-        && g->spikes_frame && g->input && g->settled;
+        && g->spikes_frame && g->skipped && g->input && g->settled;
 }
 
 int main(int argc, char **argv) {
@@ -115,6 +158,8 @@ int main(int argc, char **argv) {
     if (!in) { perror("input"); return 1; }
 
     build_tables(dt);
+    const double period_ms = measure_period(dt, i_white);
+    const double frame_ms = steps * (double)dt;
 
     Groups cur, nxt;
     if (!groups_alloc(&cur, npix) || !groups_alloc(&nxt, npix)) {
@@ -142,6 +187,7 @@ int main(int argc, char **argv) {
     cur.input[0] = 0;
     cur.settled[0] = 0;
     cur.spikes_frame[0] = 0;
+    cur.skipped[0] = 0;
 
     const double t0 = now_sec();
     long long spikes = 0;
@@ -165,25 +211,40 @@ int main(int argc, char **argv) {
                 gid = nxt.ngroups++;
                 key2gid[key] = gid;
                 int old = pixel_gid[i];
-                nxt.V[gid] = cur.V[old];
-                nxt.m[gid] = cur.m[old];
-                nxt.h[gid] = cur.h[old];
-                nxt.n[gid] = cur.n[old];
+                float sv = cur.V[old], sm = cur.m[old];
+                float sh = cur.h[old], sn = cur.n[old];
+                nxt.skipped[gid] = 0;
+                if (cur.settled[old] && bit != cur.input[old]
+                    && cur.input[old] && cur.spikes_frame[old] > 0
+                    && cur.skipped[old] > 0 && period_ms > 0) {
+                    // Phase correction: advance the frozen limit-cycle
+                    // state by the skipped time modulo the firing period.
+                    double shift = fmod(cur.skipped[old] * frame_ms,
+                                        period_ms);
+                    int adv = (int)lround(shift / dt);
+                    for (int a = 0; a < adv; a++)
+                        sv = step_state(sv, &sm, &sh, &sn, i_white, dt);
+                }
+                nxt.V[gid] = sv;
+                nxt.m[gid] = sm;
+                nxt.h[gid] = sh;
+                nxt.n[gid] = sn;
                 nxt.count[gid] = 0;
                 nxt.input[gid] = (uint8_t)bit;
-                nxt.startV[gid] = cur.V[old];
-                nxt.startM[gid] = cur.m[old];
-                nxt.startH[gid] = cur.h[old];
-                nxt.startN[gid] = cur.n[old];
+                nxt.startV[gid] = sv;
+                nxt.startM[gid] = sm;
+                nxt.startH[gid] = sh;
+                nxt.startN[gid] = sn;
                 nxt.spikes_frame[gid] = cur.spikes_frame[old];
                 if (cur.settled[old] && bit == cur.input[old]) {
                     // Input unchanged and trajectory settled: skip simulation.
                     nxt.settled[gid] = 1;
                     nxt.settled_vmax[gid] = cur.settled_vmax[old];
                     nxt.vmax[gid] = cur.settled_vmax[old];
+                    nxt.skipped[gid] = cur.skipped[old] + 1;
                 } else {
                     nxt.settled[gid] = 0;
-                    nxt.vmax[gid] = cur.V[old];
+                    nxt.vmax[gid] = sv;
                 }
             }
             nxt.count[gid]++;
@@ -208,21 +269,8 @@ int main(int argc, char **argv) {
             for (int a = 0; a < nactive; a++) {
                 int i = active[a];
                 float v = cur.V[i];
-                int bin = (int)((v - V_MIN) * (1.0f / V_STEP) + 0.5f);
-                if (bin < 0) bin = 0;
-                if (bin >= N_BINS) bin = N_BINS - 1;
-
-                float mm = m_inf[bin] + (cur.m[i] - m_inf[bin]) * m_dec[bin];
-                float hh = h_inf[bin] + (cur.h[i] - h_inf[bin]) * h_dec[bin];
-                float nn = n_inf[bin] + (cur.n[i] - n_inf[bin]) * n_dec[bin];
-                cur.m[i] = mm; cur.h[i] = hh; cur.n[i] = nn;
-
-                float i_na = 120.0f * mm * mm * mm * hh * (v - 50.0f);
-                float i_k  = 36.0f * nn * nn * nn * nn * (v + 77.0f);
-                float i_l  = 0.3f * (v + 54.387f);
-                float i_inj = cur.input[i] ? i_white : 0.0f;
-
-                float v_new = v + dt * (i_inj - i_na - i_k - i_l); // Cm = 1
+                float v_new = step_state(v, &cur.m[i], &cur.h[i], &cur.n[i],
+                                         cur.input[i] ? i_white : 0.0f, dt);
                 if (v < 0.0f && v_new >= 0.0f) {
                     spikes += cur.count[i];
                     cur.spikes_frame[i]++;
